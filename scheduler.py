@@ -6,6 +6,7 @@ Runs daily at 10am Eastern:
   Wednesday: Remind non-responders again
   Thursday:  (Future: auto-build roster from schedule import)
 """
+import sys
 import sqlite3
 import os
 import time
@@ -14,6 +15,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import groupme as gm
 import requests as http_requests
+
+# Force unbuffered stdout so print() output appears in Docker logs immediately
+sys.stdout.reconfigure(line_buffering=True)
+sys.stderr.reconfigure(line_buffering=True)
 
 TZ = ZoneInfo('America/New_York')
 TARGET_HOUR = 10  # 10am Eastern
@@ -37,6 +42,14 @@ def get_setting(key, default=None):
     row = c.fetchone()
     conn.close()
     return row['value'] if row else default
+
+
+def set_setting(key, value):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', (key, value))
+    conn.commit()
+    conn.close()
 
 
 def get_gm_map():
@@ -270,9 +283,18 @@ def monday_post():
 
     print(f'Monday post for game {game_id} ({game_date}): {results}')
 
+    # Auto-resume reminders for the new week
+    if get_setting('reminders_paused') == '1':
+        set_setting('reminders_paused', '0')
+        print('Auto-resumed reminders for new game week')
+
 
 def reminder_post():
     """Tag members who haven't responded to the current week's event."""
+    if get_setting('reminders_paused') == '1':
+        print('Reminders are paused, skipping')
+        return
+
     token = get_setting('groupme_access_token')
     group_id = get_setting('groupme_group_id')
     if not token or not group_id:
@@ -301,9 +323,13 @@ def reminder_post():
     conn.close()
 
     # Get categorized responses
-    responses = {'going': set(), 'not_going': set(), 'maybe': set()}
+    responses = None
     if gm_event_id:
         responses = gm.get_event_respondents(token, group_id, gm_event_id)
+
+    if responses is None:
+        print(f'ERROR: Could not fetch event responses for game {game_id}, skipping reminder to avoid tagging everyone')
+        return
 
     # Definitive = going or not_going. Tag everyone else (maybe + no response).
     definitive = responses['going'] | responses['not_going']

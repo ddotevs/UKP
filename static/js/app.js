@@ -1460,6 +1460,11 @@ async function renderViewLineup(gameId, selectedPlayer = null) {
     } else if (lineupData.availablePlayers.length === 0) {
         contentHtml = `<div class="empty-state"><div class="empty-state-icon">👥</div><p>No lineup set for this game</p></div>`;
     } else {
+        // Check if we should collapse to single inning (same logic as admin view)
+        const femaleCount = lineupData.availablePlayers.filter(p => lineupData.genders[p]).length;
+        const viewSingleInning = lineupData.availablePlayers.length <= 11 && femaleCount >= 4;
+        const viewInnings = viewSingleInning ? [1] : [1, 2, 3, 4, 5, 6, 7];
+
         // Player filter dropdown
         const playerFilterHtml = `
             <div class="player-filter">
@@ -1483,7 +1488,7 @@ async function renderViewLineup(gameId, selectedPlayer = null) {
             const isFemale = lineupData.genders[selectedPlayer];
             
             let inningsHtml = '';
-            for (let inning = 1; inning <= 7; inning++) {
+            for (const inning of viewInnings) {
                 const position = lineupData.lineup[inning]?.[selectedPlayer] || '-';
                 const abbrev = position !== '-' ? (lineupData.abbreviations[position] || position) : '-';
                 const fullName = position !== '-' ? position : 'Not assigned';
@@ -1491,7 +1496,7 @@ async function renderViewLineup(gameId, selectedPlayer = null) {
                 
                 inningsHtml += `
                     <div class="player-inning-card ${isOut ? 'is-out' : ''}">
-                        <div class="inning-number">Inning ${inning}</div>
+                        <div class="inning-number">${viewSingleInning ? 'Position' : `Inning ${inning}`}</div>
                         <div class="inning-position">${abbrev}</div>
                         <div class="inning-position-full">${fullName}</div>
                     </div>
@@ -1516,8 +1521,8 @@ async function renderViewLineup(gameId, selectedPlayer = null) {
         } else {
             // Show full table (desktop) + mobile cards
             let headerRow = '<tr><th>#</th><th>Player</th>';
-            for (let i = 1; i <= 7; i++) {
-                headerRow += `<th>Inn ${i}</th>`;
+            for (const i of viewInnings) {
+                headerRow += viewSingleInning ? `<th>Position</th>` : `<th>Inn ${i}</th>`;
             }
             headerRow += '</tr>';
             
@@ -1534,7 +1539,7 @@ async function renderViewLineup(gameId, selectedPlayer = null) {
                 
                 // Mobile card
                 let positionsHtml = '';
-                for (let inning = 1; inning <= 7; inning++) {
+                for (const inning of viewInnings) {
                     const position = lineupData.lineup[inning]?.[player] || '-';
                     const abbrev = position !== '-' ? (lineupData.abbreviations[position] || position) : '-';
                     const isOut = position === 'Out';
@@ -1555,7 +1560,7 @@ async function renderViewLineup(gameId, selectedPlayer = null) {
                         <div class="mobile-positions">
                             ${positionsHtml}
                         </div>
-                        <div class="mobile-tap-hint">Tap to view details</div>
+                        ${viewSingleInning ? '' : '<div class="mobile-tap-hint">Tap to view details</div>'}
                     </div>
                 `;
             });
@@ -1946,6 +1951,9 @@ function renderSettings(settings) {
         ? settings.groupme_access_token.substring(0, 8) + '...' 
         : '';
     
+    const remindersPaused = settings.reminders_paused === '1';
+    const chatbotEnabled = settings.chatbot_enabled !== 'false';
+    
     panel.innerHTML = `
         <div class="card roster-section">
             <div class="card-header">
@@ -1977,28 +1985,34 @@ function renderSettings(settings) {
                     <button type="button" class="btn btn-secondary" onclick="testGroupMe()">Test Connection</button>
                 </div>
             </form>
+            <div id="gmMembersList" style="padding: 0 var(--space-lg) var(--space-lg);">
+            </div>
         </div>
         
         <div class="card roster-section">
             <div class="card-header">
-                <h3 class="card-title">Send Bot Message</h3>
+                <h3 class="card-title">Bot Controls</h3>
             </div>
             <div style="padding: 0 var(--space-lg) var(--space-lg);">
+                <div style="display: flex; gap: var(--space-md); align-items: center; flex-wrap: wrap; margin-bottom: var(--space-lg);">
+                    <button class="btn ${remindersPaused ? 'btn-primary' : 'btn-danger'}" onclick="toggleReminders(${remindersPaused ? 'false' : 'true'})">
+                        ${remindersPaused ? 'Resume Reminders' : 'Pause Reminders'}
+                    </button>
+                    <span class="text-muted">${remindersPaused ? 'Reminders paused' : 'Reminders active — tagging non-responders Tue/Wed'}</span>
+                </div>
+                <div style="display: flex; gap: var(--space-md); align-items: center; flex-wrap: wrap; margin-bottom: var(--space-lg);">
+                    <button class="btn ${chatbotEnabled ? 'btn-danger' : 'btn-primary'}" onclick="toggleChatbot(${chatbotEnabled ? 'false' : 'true'})">
+                        ${chatbotEnabled ? 'Pause Chatbot' : 'Resume Chatbot'}
+                    </button>
+                    <span class="text-muted">${chatbotEnabled ? 'Chatbot active — responding to messages' : 'Chatbot paused'}</span>
+                </div>
+                <hr style="border: none; border-top: 1px solid var(--border); margin-bottom: var(--space-lg);">
                 <div class="form-group">
-                    <label>Message</label>
+                    <label>Send Bot Message</label>
                     <textarea class="form-input" id="botMessageText" rows="3" placeholder="Type a message to post as the bot..."></textarea>
                 </div>
                 <button class="btn btn-groupme" onclick="sendBotMessage()">Send as Bot</button>
                 <div id="botMessageStatus" style="margin-top: var(--space-sm);"></div>
-            </div>
-        </div>
-        
-        <div class="card roster-section">
-            <div class="card-header">
-                <h3 class="card-title">GroupMe Members</h3>
-            </div>
-            <div id="gmMembersList" style="padding: 0 var(--space-lg) var(--space-lg);">
-                <p class="text-muted">Click "Test Connection" above to load group members</p>
             </div>
         </div>
     `;
@@ -2023,6 +2037,30 @@ async function saveSettings(event) {
         alert('Settings saved.');
     } catch (error) {
         alert('Failed to save: ' + error.message);
+    }
+}
+
+async function toggleReminders(pause) {
+    try {
+        await api('/api/settings/reminders-paused', {
+            method: 'POST',
+            body: JSON.stringify({ paused: pause })
+        });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to toggle reminders: ' + error.message);
+    }
+}
+
+async function toggleChatbot(enable) {
+    try {
+        await api('/api/settings/chatbot-enabled', {
+            method: 'POST',
+            body: JSON.stringify({ enabled: enable })
+        });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to toggle chatbot: ' + error.message);
     }
 }
 

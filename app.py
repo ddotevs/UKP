@@ -1324,6 +1324,8 @@ def get_settings():
         'groupme_access_token': get_setting('groupme_access_token', ''),
         'groupme_group_id': get_setting('groupme_group_id', ''),
         'groupme_bot_id': get_setting('groupme_bot_id', ''),
+        'reminders_paused': get_setting('reminders_paused', '0'),
+        'chatbot_enabled': get_setting('chatbot_enabled', 'true'),
     })
 
 
@@ -1335,6 +1337,24 @@ def update_settings():
         if key in data:
             set_setting(key, data[key].strip())
     return jsonify({'success': True})
+
+
+@app.route('/api/settings/reminders-paused', methods=['POST'])
+@login_required
+def toggle_reminders_paused():
+    data = request.json
+    paused = '1' if data.get('paused') else '0'
+    set_setting('reminders_paused', paused)
+    return jsonify({'success': True, 'reminders_paused': paused})
+
+
+@app.route('/api/settings/chatbot-enabled', methods=['POST'])
+@login_required
+def toggle_chatbot_enabled():
+    data = request.json
+    enabled = 'true' if data.get('enabled') else 'false'
+    set_setting('chatbot_enabled', enabled)
+    return jsonify({'success': True, 'chatbot_enabled': enabled})
 
 
 # ========== GroupMe Routes ==========
@@ -1527,10 +1547,22 @@ def render_lineup_image(game_id):
             lineup[inn] = {}
         lineup[inn][row['player_name']] = row['position']
 
+    # Get player genders for single-inning collapse check
+    c.execute('SELECT player_name, is_female FROM main_roster')
+    genders = {row['player_name']: bool(row['is_female']) for row in c.fetchall()}
+    c.execute('SELECT player_name, is_female FROM substitutes')
+    for row in c.fetchall():
+        genders[row['player_name']] = bool(row['is_female'])
+
     conn.close()
 
     if not players:
         return None
+
+    # Single-inning collapse: same logic as JS canCollapseSingleInning()
+    female_count = sum(1 for p in players if genders.get(p))
+    single_inning = len(players) <= 11 and female_count >= 4
+    innings = [1] if single_inning else list(range(1, 8))
 
     # Image dimensions
     try:
@@ -1542,7 +1574,8 @@ def render_lineup_image(game_id):
         font_sm = font
         font_hdr = font
 
-    col_widths = [30, 140] + [50] * 7  # #, Name, Inn1-7
+    inn_col_width = 80 if single_inning else 50
+    col_widths = [30, 140] + [inn_col_width] * len(innings)
     row_height = 26
     header_height = 50
     padding = 10
@@ -1559,7 +1592,7 @@ def render_lineup_image(game_id):
     # Table header
     y = header_height
     x = padding
-    header_labels = ['#', 'Player'] + [f'Inn {i}' for i in range(1, 8)]
+    header_labels = ['#', 'Player'] + (['Position'] if single_inning else [f'Inn {i}' for i in innings])
     draw.rectangle([padding, y, table_width - padding, y + row_height], fill='#2C3E50')
     for i, label in enumerate(header_labels):
         draw.text((x + 4, y + 5), label, fill='#FFFFFF', font=font)
@@ -1577,18 +1610,18 @@ def render_lineup_image(game_id):
         draw.text((x + 4, y + 5), player[:16], fill='#E6EDF3', font=font_sm)
         x += col_widths[1]
 
-        for inn in range(1, 8):
+        for col_idx, inn in enumerate(innings):
             pos = lineup.get(inn, {}).get(player, '-')
             abbrev = POSITION_ABBREVIATIONS.get(pos, pos) if pos != '-' else '-'
             if pos == 'Out':
-                draw.rectangle([x, y, x + col_widths[2], y + row_height], fill='#5C1A1A')
+                draw.rectangle([x, y, x + col_widths[2 + col_idx], y + row_height], fill='#5C1A1A')
                 color = '#FF6B6B'
             elif pos != '-':
                 color = '#27AE60'
             else:
                 color = '#484F58'
             draw.text((x + 4, y + 5), abbrev, fill=color, font=font_sm)
-            x += col_widths[2]
+            x += col_widths[2 + col_idx]
 
     buf = io.BytesIO()
     img.save(buf, format='PNG')

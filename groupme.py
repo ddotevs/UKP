@@ -91,13 +91,33 @@ def get_event(token, conversation_id, event_id):
     return resp.json()
 
 
+def list_events(token, conversation_id):
+    """List all calendar events in a GroupMe group."""
+    resp = requests.get(
+        f'{BASE_URL}/conversations/{conversation_id}/events/list',
+        params={'token': token},
+    )
+    resp.raise_for_status()
+    return resp.json().get('response', {}).get('events', [])
+
+
 def get_event_respondents(token, conversation_id, event_id):
     """Get categorized event responses.
-    Returns dict with 'going', 'not_going', and 'maybe' sets of user_ids.
+    Returns dict with 'going', 'not_going', and 'maybe' sets of user_ids,
+    or None if the API call fails.
     """
     try:
-        data = get_event(token, conversation_id, event_id)
-        event = data.get('response', {}).get('event', {})
+        # Use the list endpoint and find our event -- the single-event GET
+        # endpoint (/events/{id}) has been returning 500 since ~Sep 2026.
+        events = list_events(token, conversation_id)
+        event = None
+        for ev in events:
+            if ev.get('event_id') == event_id:
+                event = ev
+                break
+        if event is None:
+            print(f'WARNING: event {event_id} not found in events list (may have expired)')
+            return None
         result = {'going': set(), 'not_going': set(), 'maybe': set()}
         for uid in event.get('going', []):
             result['going'].add(str(uid))
@@ -106,8 +126,9 @@ def get_event_respondents(token, conversation_id, event_id):
         for uid in event.get('maybe_going', []):
             result['maybe'].add(str(uid))
         return result
-    except Exception:
-        return {'going': set(), 'not_going': set(), 'maybe': set()}
+    except Exception as e:
+        print(f'ERROR: get_event_respondents failed for event {event_id}: {type(e).__name__}: {e}')
+        return None
 
 
 def build_game_message(game_date, opponent, all_roster_names, groupme_user_map, game_time=None, weather_line=None):
