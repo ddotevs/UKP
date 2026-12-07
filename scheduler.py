@@ -14,6 +14,7 @@ import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import groupme as gm
+import teams
 import requests as http_requests
 
 # Force unbuffered stdout so print() output appears in Docker logs immediately
@@ -52,21 +53,10 @@ def set_setting(key, value):
     conn.close()
 
 
-def get_gm_map():
-    """Build player_name -> groupme_user_id map from both roster tables."""
-    conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT player_name, groupme_user_id FROM main_roster WHERE groupme_user_id IS NOT NULL')
-    gm_map = {row['player_name']: row['groupme_user_id'] for row in c.fetchall()}
-    c.execute('SELECT player_name, groupme_user_id FROM substitutes WHERE groupme_user_id IS NOT NULL')
-    gm_map.update({row['player_name']: row['groupme_user_id'] for row in c.fetchall()})
-    conn.close()
-    return gm_map
-
-
-def ensure_next_game_exists():
-    """Create this week's game in the DB from the stored schedule if it doesn't exist yet."""
-    schedule_json = get_setting('fall_26_schedule')
+def ensure_next_game_exists(team_id):
+    """Create this week's game for a team from its stored schedule if it doesn't exist yet."""
+    schedule_json = teams.get_setting('schedule', None, team_id)
+    team_name = teams.get_team(team_id)['name']
     if not schedule_json:
         return
     schedule = json.loads(schedule_json)
@@ -80,19 +70,19 @@ def ensure_next_game_exists():
         if game_date < today_str or game_date > week_end:
             continue
         # Check if this game already exists
-        c.execute('SELECT id FROM games WHERE game_date = ?', (game_date,))
+        c.execute('SELECT id FROM games WHERE game_date = ? AND team_id = ?', (game_date, team_id))
         if c.fetchone():
             continue
         # Create it
-        c.execute('INSERT INTO games (game_date, team_name, opponent_name, game_time) VALUES (?, ?, ?, ?)',
-                  (game_date, 'Unsolicited Kick Pics', entry['opponent'], entry['time']))
+        c.execute('INSERT INTO games (game_date, team_name, opponent_name, game_time, team_id) VALUES (?, ?, ?, ?, ?)',
+                  (game_date, team_name, entry.get('opponent'), entry.get('time'), team_id))
         conn.commit()
-        print(f'Created game: {game_date} vs {entry["opponent"]} at {entry["time"]}')
+        print(f'[{team_name}] Created game: {game_date} vs {entry.get("opponent")} at {entry.get("time")}')
         break
     conn.close()
 
 
-def find_next_game():
+def find_next_game(team_id):
     """Find this week's game that hasn't been posted to GroupMe yet.
     Only looks at games within the next 7 days to avoid posting early.
     """
@@ -103,17 +93,17 @@ def find_next_game():
     c.execute('''
         SELECT g.id, g.game_date, g.opponent_name, g.game_time 
         FROM games g
-        WHERE g.game_date >= ? AND g.game_date <= ?
+        WHERE g.game_date >= ? AND g.game_date <= ? AND g.team_id = ?
         AND g.id NOT IN (SELECT game_id FROM groupme_events WHERE event_type = 'event')
         ORDER BY g.game_date ASC
         LIMIT 1
-    ''', (today, week_end))
+    ''', (today, week_end, team_id))
     game = c.fetchone()
     conn.close()
     return game
 
 
-def find_current_week_game():
+def find_current_week_game(team_id):
     """Find the game for this week that has already been posted."""
     conn = get_db()
     c = conn.cursor()
@@ -126,10 +116,10 @@ def find_current_week_game():
         FROM groupme_events ge
         JOIN games g ON g.id = ge.game_id
         WHERE ge.event_type = 'event'
-        AND g.game_date >= ? AND g.game_date <= ?
+        AND g.game_date >= ? AND g.game_date <= ? AND g.team_id = ?
         ORDER BY g.game_date ASC
         LIMIT 1
-    ''', (today_str, week_end))
+    ''', (today_str, week_end, team_id))
     row = c.fetchone()
     conn.close()
     return row
@@ -147,16 +137,6 @@ def already_reminded_today(game_id):
     exists = c.fetchone() is not None
     conn.close()
     return exists
-
-
-def get_main_roster():
-    """Get main roster player names only (not subs)."""
-    conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT player_name FROM main_roster ORDER BY player_name')
-    names = [row['player_name'] for row in c.fetchall()]
-    conn.close()
-    return names
 
 
 def get_players_in(game_id):
@@ -205,18 +185,19 @@ def get_game_day_forecast(game_date, game_time=None):
     return None
 
 
-def monday_post():
-    """Post game event + announcement for the next unposted game."""
+def monday_post(team_id):
+    """Post game event + announcement for a team's next unposted game."""
     # Ensure the next game exists in the DB from the stored schedule
-    ensure_next_game_exists()
+    ensure_next_game_exists(team_id)
 
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    main = teams.main_group(team_id)
+    group_id = main and main['groupId']
     if not token or not group_id:
         print('GroupMe not configured, skipping')
         return
 
-    game = find_next_game()
+    game = find_next_game(team_id)
     if not game:
         print('No unposted upcoming games')
         return
@@ -225,8 +206,8 @@ def monday_post():
     game_date = game['game_date']
     opponent = game['opponent_name']
     game_time = game['game_time']
-    main_roster = get_main_roster()
-    gm_map = get_gm_map()
+    main_roster = teams.roster_names(team_id)
+    gm_map = teams.gm_map(team_id)
     weather = get_game_day_forecast(game_date, game_time)
 
     results = {}
@@ -247,7 +228,7 @@ def monday_post():
         end_at = f'{game_date}T{hour+1:02d}:{minute:02d}:00-04:00'
 
         # Game number from schedule
-        schedule_json = get_setting('fall_26_schedule')
+        schedule_json = teams.get_setting('schedule', None, team_id)
         game_num = ''
         if schedule_json:
             schedule = json.loads(schedule_json)
@@ -284,24 +265,25 @@ def monday_post():
     print(f'Monday post for game {game_id} ({game_date}): {results}')
 
     # Auto-resume reminders for the new week
-    if get_setting('reminders_paused') == '1':
-        set_setting('reminders_paused', '0')
+    if teams.get_setting('reminders_paused', None, team_id) == '1':
+        teams.set_setting('reminders_paused', '0', team_id)
         print('Auto-resumed reminders for new game week')
 
 
-def reminder_post():
-    """Tag members who haven't responded to the current week's event."""
-    if get_setting('reminders_paused') == '1':
+def reminder_post(team_id):
+    """Tag a team's members who haven't responded to the current week's event."""
+    if teams.get_setting('reminders_paused', None, team_id) == '1':
         print('Reminders are paused, skipping')
         return
 
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    main = teams.main_group(team_id)
+    group_id = main and main['groupId']
     if not token or not group_id:
         print('GroupMe not configured, skipping')
         return
 
-    game_row = find_current_week_game()
+    game_row = find_current_week_game(team_id)
     if not game_row:
         print('No posted game this week to remind about')
         return
@@ -313,14 +295,10 @@ def reminder_post():
         print(f'Already reminded today for game {game_id}')
         return
 
-    # Main roster only (no subs — they aren't in the group and can't respond)
-    conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT player_name, groupme_user_id FROM main_roster WHERE groupme_user_id IS NOT NULL AND COALESCE(exclude_reminders, 0) = 0')
-    roster_rows = c.fetchall()
+    # Team roster only (no subs — they aren't in the group and can't respond)
+    roster_rows = teams.roster(team_id, groupme_only=True, reminders_only=True)
     id_to_player = {str(row['groupme_user_id']): row['player_name'] for row in roster_rows}
     gm_map = {row['player_name']: str(row['groupme_user_id']) for row in roster_rows}
-    conn.close()
 
     # Get categorized responses
     responses = None
@@ -344,7 +322,7 @@ def reminder_post():
         # Build event link
         event_url = None
         if gm_event_id:
-            share_token = get_setting('groupme_share_token', '')
+            share_token = teams.get_setting('groupme_share_token', '', team_id)
             if share_token:
                 event_url = f'https://groupme.com/join_event/{group_id}/{gm_event_id}/{share_token}'
         text, mentions = gm.build_reminder_message(non_responders, gm_map, event_url=event_url)
@@ -371,7 +349,28 @@ def seconds_until_next_10am():
     return (target - now).total_seconds()
 
 
+def run_day(day, now=None):
+    """Run the day's job for every team, isolating failures per team."""
+    now = now or datetime.now(TZ)
+    if day == 3:  # Thursday
+        print('Thursday: roster auto-build not yet implemented (waiting on schedule import)')
+        return
+    if day not in (0, 1, 2):
+        print(f'{now.strftime("%A")}: no scheduled action')
+        return
+    for team in teams.list_teams():
+        print(f'--- {team["name"]} ---')
+        try:
+            if day == 0:  # Monday
+                monday_post(team['id'])
+            else:  # Tuesday, Wednesday
+                reminder_post(team['id'])
+        except Exception as e:
+            print(f'Scheduler error for {team["name"]}: {e}')
+
+
 def main():
+    teams.migrate()
     print('UKP Scheduler started')
     while True:
         wait = seconds_until_next_10am()
@@ -382,17 +381,7 @@ def main():
         day = now.weekday()  # 0=Mon, 1=Tue, 2=Wed, 3=Thu
         print(f'Woke up: {now.strftime("%A %Y-%m-%d %H:%M %Z")}')
 
-        try:
-            if day == 0:  # Monday
-                monday_post()
-            elif day in (1, 2):  # Tuesday, Wednesday
-                reminder_post()
-            elif day == 3:  # Thursday
-                print('Thursday: roster auto-build not yet implemented (waiting on schedule import)')
-            else:
-                print(f'{now.strftime("%A")}: no scheduled action')
-        except Exception as e:
-            print(f'Scheduler error: {e}')
+        run_day(day, now)
 
         # Sleep 1 hour to avoid re-triggering at 10am
         time.sleep(3600)

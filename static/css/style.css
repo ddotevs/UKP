@@ -163,6 +163,43 @@ h4 { font-size: 1.25rem; }
     font-size: 1.75rem;
 }
 
+.team-switcher {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    padding: var(--space-xs) var(--space-sm);
+    font-family: inherit;
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.team-switcher:focus {
+    outline: none;
+    border-color: var(--primary);
+}
+
+.group-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-md);
+    flex-wrap: wrap;
+    padding: var(--space-sm) 0;
+    border-bottom: 1px solid var(--border-light);
+}
+
+.group-row:last-child {
+    border-bottom: none;
+}
+
+.group-row-actions {
+    display: flex;
+    gap: var(--space-sm);
+    flex-wrap: wrap;
+}
+
 .auth-section {
     display: flex;
     align-items: center;

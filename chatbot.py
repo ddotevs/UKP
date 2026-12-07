@@ -11,6 +11,15 @@ from zoneinfo import ZoneInfo
 import groupme as gm
 import requests as http_requests
 import rules_engine
+import teams
+from contextvars import ContextVar
+
+# Team the current message belongs to (set by handle_message)
+_current_team = ContextVar('current_team', default=None)
+
+
+def current_team_id():
+    return _current_team.get() or teams.primary_team_id()
 
 TZ = ZoneInfo('America/New_York')
 
@@ -27,24 +36,18 @@ def get_db():
 
 
 def get_setting(key, default=None):
-    conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT value FROM settings WHERE key = ?', (key,))
-    row = c.fetchone()
-    conn.close()
-    return row['value'] if row else default
+    """Team-scoped keys resolve to the current message's team."""
+    return teams.get_setting(key, default, current_team_id())
+
+
+def main_group_id():
+    main = teams.main_group(current_team_id())
+    return main['groupId'] if main else None
 
 
 def get_gm_map():
-    """Build player_name -> groupme_user_id map from both roster tables."""
-    conn = get_db()
-    c = conn.cursor()
-    c.execute('SELECT player_name, groupme_user_id FROM main_roster WHERE groupme_user_id IS NOT NULL')
-    gm_map = {row['player_name']: row['groupme_user_id'] for row in c.fetchall()}
-    c.execute('SELECT player_name, groupme_user_id FROM substitutes WHERE groupme_user_id IS NOT NULL')
-    gm_map.update({row['player_name']: row['groupme_user_id'] for row in c.fetchall()})
-    conn.close()
-    return gm_map
+    """Build player_name -> groupme_user_id map for the team roster plus subs."""
+    return teams.gm_map(current_team_id())
 
 
 def init_rules_engine():
@@ -90,7 +93,8 @@ def get_next_game():
     conn = get_db()
     c = conn.cursor()
     today = datetime.now(TZ).strftime('%Y-%m-%d')
-    c.execute('SELECT id, game_date, team_name, opponent_name, game_time FROM games WHERE game_date >= ? ORDER BY game_date ASC LIMIT 1', (today,))
+    c.execute('SELECT id, game_date, team_name, opponent_name, game_time FROM games WHERE game_date >= ? AND team_id = ? ORDER BY game_date ASC LIMIT 1',
+              (today, current_team_id()))
     game = c.fetchone()
     conn.close()
     return game
@@ -133,11 +137,13 @@ def cmd_whos_in(text):
         return "No event posted for this game yet — can't check responses."
 
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    group_id = main_group_id()
     if not token or not group_id:
         return "GroupMe not configured."
 
     responses = gm.get_event_respondents(token, group_id, row['groupme_event_id'])
+    if responses is None:
+        return "Couldn't reach GroupMe to check responses. Try again in a bit."
     going_ids = responses['going']
 
     if not going_ids:
@@ -174,7 +180,7 @@ def cmd_countdown(text):
 @command("who hasn't responded", "who hasnt responded", 'no response', 'non responders')
 def cmd_non_responders(text):
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    group_id = main_group_id()
     if not token or not group_id:
         return "GroupMe not configured."
     game = get_next_game()
@@ -188,12 +194,15 @@ def cmd_non_responders(text):
         conn.close()
         return "No event posted for this game yet."
     event_id = row['groupme_event_id']
-    # Get main roster players with GroupMe IDs (excluding opted-out)
-    c.execute('SELECT player_name, groupme_user_id FROM main_roster WHERE groupme_user_id IS NOT NULL AND COALESCE(exclude_reminders, 0) = 0')
-    id_to_player = {str(row['groupme_user_id']): row['player_name'] for row in c.fetchall()}
     conn.close()
+    # Team roster players with GroupMe IDs (excluding opted-out)
+    id_to_player = {str(row['groupme_user_id']): row['player_name']
+                    for row in teams.roster(current_team_id(), groupme_only=True, reminders_only=True)}
 
     responses = gm.get_event_respondents(token, group_id, event_id)
+    if responses is None:
+        return "Couldn't reach GroupMe to check responses. Try again in a bit."
+
     # "Responded" = going OR not_going (they gave a definitive answer)
     definitive = responses['going'] | responses['not_going']
     # Non-responders = maybe + no response at all
@@ -220,10 +229,9 @@ def cmd_sub_needed(text):
     game = get_next_game()
     if not game:
         return "No upcoming games."
-    sub_group_id = get_setting('groupme_sub_group_id')
-    bot_id = get_setting('groupme_bot_id')
-    if not sub_group_id:
-        return "Sub group not configured. Set 'groupme_sub_group_id' in settings."
+    sub_groups = teams.team_groups(current_team_id(), 'sub')
+    if not sub_groups:
+        return "No sub request groups set up for this team. Add them in Settings."
     date = datetime.strptime(game['game_date'], '%Y-%m-%d')
     game_time = game['game_time'] or get_setting('default_game_time', '7:00 PM')
     park = get_setting('park_name', 'the field')
@@ -254,14 +262,28 @@ def cmd_sub_needed(text):
 
     msg = f"SUB NEEDED!\n\n{need_str} for {date.strftime('%A, %B %-d')} at {game_time} @ {park}.\n\nReply here or DM if you can make it!"
 
+    team = teams.get_team(current_team_id())
+    if team and not team['is_primary']:
+        msg = msg.replace('SUB NEEDED!', f"SUB NEEDED! ({team['name']})", 1)
+
+    # Post to every sub group: as that group's bot if it has one, otherwise as the account user
     token = get_setting('groupme_access_token')
-    if token:
+    posted, failed = [], []
+    for g in sub_groups:
         try:
-            gm.post_message(token, sub_group_id, msg)
-            return "Sub request posted to the subs group!"
+            if g['botId']:
+                gm.post_bot_message(g['botId'], msg)
+            elif token:
+                gm.post_message(token, g['groupId'], msg)
+            else:
+                raise RuntimeError('no bot or access token')
+            posted.append(g['name'])
         except Exception as e:
-            return f"Failed to post to subs group: {e}"
-    return "Access token not configured."
+            failed.append(f"{g['name']} ({e})")
+    reply = f"Sub request posted to {len(posted)} group{'s' if len(posted) != 1 else ''}: {', '.join(posted)}" if posted else "Sub request was not posted."
+    if failed:
+        reply += "\nFailed: " + '; '.join(failed)
+    return reply
 
 
 # ========================================
@@ -490,10 +512,18 @@ def cmd_help(text):
 # ========================================
 # Main Handler
 # ========================================
-def handle_message(data):
-    """Process an incoming GroupMe callback message.
+def handle_message(data, team_id=None):
+    """Process an incoming GroupMe callback message for a team.
     Returns a response string, or None to stay silent.
     """
+    token = _current_team.set(team_id)
+    try:
+        return _handle_message(data)
+    finally:
+        _current_team.reset(token)
+
+
+def _handle_message(data):
     # Ignore messages from bots (avoid infinite loops)
     if data.get('sender_type') == 'bot':
         return None
@@ -504,7 +534,8 @@ def handle_message(data):
 
     # Check if the bot was mentioned by any known name
     bot_name = get_setting('groupme_bot_name', 'AI.Drew')
-    bot_names = [bot_name, 'UKP Bot', 'AI.Drew']
+    main = teams.main_group(current_team_id())
+    bot_names = [bot_name, 'UKP Bot', 'AI.Drew'] + ([main['botName']] if main and main.get('botName') else [])
     # Deduplicate and lowercase for matching
     bot_names_lower = list(set(n.lower() for n in bot_names))
 

@@ -22,7 +22,9 @@ const state = {
     abbreviations: {},
     currentViewGameId: null,
     selectedPlayer: null,
-    showAllInnings: false
+    showAllInnings: false,
+    teams: [],
+    teamId: null
 };
 
 // ========================================
@@ -30,11 +32,12 @@ const state = {
 // ========================================
 async function api(endpoint, options = {}) {
     const response = await fetch(endpoint, {
+        ...options,
         headers: {
             'Content-Type': 'application/json',
+            ...teamHeaders(),
             ...options.headers
-        },
-        ...options
+        }
     });
     
     const data = await response.json();
@@ -44,6 +47,53 @@ async function api(endpoint, options = {}) {
     }
     
     return data;
+}
+
+function teamHeaders() {
+    return state.teamId ? { 'X-Team-Id': String(state.teamId) } : {};
+}
+
+// ========================================
+// Team Functions
+// ========================================
+async function loadTeams() {
+    try {
+        state.teams = await api('/api/teams');
+    } catch (error) {
+        console.error('Failed to load teams:', error);
+        state.teams = [];
+    }
+    const urlTeam = parseInt(new URLSearchParams(window.location.search).get('team'), 10);
+    const savedTeam = parseInt(localStorage.getItem('ukpTeamId'), 10);
+    const valid = id => state.teams.some(t => t.id === id);
+    const primary = state.teams.find(t => t.isPrimary) || state.teams[0];
+    state.teamId = valid(urlTeam) ? urlTeam : valid(savedTeam) ? savedTeam : (primary ? primary.id : null);
+    renderTeamSwitcher();
+}
+
+function currentTeam() {
+    return state.teams.find(t => t.id === state.teamId) || null;
+}
+
+function renderTeamSwitcher() {
+    const select = document.getElementById('teamSwitcher');
+    if (!select) return;
+    select.innerHTML = state.teams.map(t =>
+        `<option value="${t.id}" ${t.id === state.teamId ? 'selected' : ''}>${escapeHtml(t.name)}</option>`
+    ).join('');
+    select.style.display = state.teams.length > 1 ? '' : 'none';
+}
+
+async function switchTeam(teamId) {
+    state.teamId = parseInt(teamId, 10);
+    localStorage.setItem('ukpTeamId', state.teamId);
+    // Drop team-specific state, then reload the current tab for the new team
+    state.currentGame = null;
+    state.games = [];
+    state.currentViewGameId = null;
+    state.selectedPlayer = null;
+    renderTeamSwitcher();
+    await loadCurrentTab();
 }
 
 // ========================================
@@ -962,6 +1012,7 @@ async function uploadLogo(input) {
     
     try {
         const response = await fetch(`/api/games/${state.currentGame.id}/logo`, {
+            headers: teamHeaders(),
             method: 'POST',
             body: formData
         });
@@ -1049,6 +1100,7 @@ async function loadRoster() {
         const roster = await api('/api/roster');
         const substitutes = await api('/api/substitutes');
         const users = await api('/api/auth/users');
+        state.allPlayers = await api('/api/players');
         
         renderRoster(roster, substitutes, users);
     } catch (error) {
@@ -1070,6 +1122,7 @@ async function refreshRosterData() {
         const roster = await api('/api/roster');
         const substitutes = await api('/api/substitutes');
         const users = await api('/api/auth/users');
+        state.allPlayers = await api('/api/players');
         
         renderRoster(roster, substitutes, users);
         
@@ -1156,14 +1209,18 @@ function renderRoster(roster, substitutes, users = []) {
     panel.innerHTML = `
         <div class="card roster-section">
             <div class="card-header">
-                <h3 class="card-title">Main Roster</h3>
+                <h3 class="card-title">${escapeHtml(currentTeam() ? currentTeam().name : 'Main')} Roster</h3>
             </div>
             
             <form class="form-inline mb-lg" onsubmit="addPlayer(event)">
                 <div class="form-group">
-                    <label>Add New Player</label>
-                    <input type="text" class="form-input" id="newPlayerName" 
-                           placeholder="Player name" required>
+                    <label>Add Player</label>
+                    <input type="text" class="form-input" id="newPlayerName" list="otherTeamPlayers"
+                           placeholder="New name, or pick from another team" required>
+                    <datalist id="otherTeamPlayers">
+                        ${(state.allPlayers || []).filter(p => !p.teamIds.includes(state.teamId))
+                            .map(p => `<option value="${escapeHtml(p.name)}"></option>`).join('')}
+                    </datalist>
                 </div>
                 <label class="form-checkbox">
                     <input type="checkbox" id="newPlayerFemale">
@@ -1937,6 +1994,7 @@ async function loadSettings() {
     
     try {
         const settings = await api('/api/settings');
+        state.savedGroups = await api('/api/groups');
         renderSettings(settings);
     } catch (error) {
         console.error('Failed to load settings:', error);
@@ -1946,6 +2004,9 @@ async function loadSettings() {
 
 function renderSettings(settings) {
     const panel = document.getElementById('settingsPanel');
+    const team = currentTeam();
+    const teamName = team ? team.name : '';
+    const savedGroups = state.savedGroups || [];
     
     const tokenDisplay = settings.groupme_access_token 
         ? settings.groupme_access_token.substring(0, 8) + '...' 
@@ -1953,11 +2014,133 @@ function renderSettings(settings) {
     
     const remindersPaused = settings.reminders_paused === '1';
     const chatbotEnabled = settings.chatbot_enabled !== 'false';
+    const main = settings.main_group;
+    const subIds = new Set(settings.sub_groups.map(g => g.id));
+    
+    const groupOptions = (exclude = new Set(), selected = null) => savedGroups
+        .filter(g => !exclude.has(g.id))
+        .map(g => `<option value="${g.id}" ${g.id === selected ? 'selected' : ''}>${escapeHtml(g.name)} (${escapeHtml(g.groupId)})</option>`)
+        .join('');
+    
+    const subRows = settings.sub_groups.map(g => `
+        <div class="group-row">
+            <div>
+                <strong>${escapeHtml(g.name)}</strong>
+                <span class="text-muted" style="font-size: 0.85em;">${escapeHtml(g.groupId)} · ${g.botId ? 'posts as bot' : 'posts as you'}</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" onclick="unlinkTeamGroup(${g.id}, 'sub')">Remove</button>
+        </div>
+    `).join('') || '<p class="text-muted">No sub request groups yet.</p>';
+    
+    const savedRows = savedGroups.map(g => `
+        <div class="group-row">
+            <div>
+                <strong>${escapeHtml(g.name)}</strong>
+                <span class="text-muted" style="font-size: 0.85em;">${escapeHtml(g.groupId)} · ${g.botId ? 'bot: ' + escapeHtml(g.botName || 'set') : 'no bot'}</span>
+            </div>
+            <div class="group-row-actions">
+                <button class="btn btn-ghost btn-sm" onclick="editSavedGroup(${g.id})">Edit</button>
+                ${g.botId ? '' : `<button class="btn btn-ghost btn-sm" onclick="createGroupBot(${g.id})">Create Bot</button>`}
+                <button class="btn btn-ghost btn-sm" onclick="deleteSavedGroup(${g.id})">Delete</button>
+            </div>
+        </div>
+    `).join('') || '<p class="text-muted">No saved groups yet.</p>';
     
     panel.innerHTML = `
         <div class="card roster-section">
             <div class="card-header">
-                <h3 class="card-title">GroupMe Configuration</h3>
+                <h3 class="card-title">Team: ${escapeHtml(teamName)}</h3>
+            </div>
+            <form class="settings-form" onsubmit="saveTeamSettings(event)" style="padding: 0 var(--space-lg) var(--space-lg);">
+                <div class="form-group">
+                    <label>Team Name</label>
+                    <input type="text" class="form-input" id="settingsTeamName" value="${escapeHtml(teamName)}">
+                </div>
+                <div class="form-group">
+                    <label>Default Game Time</label>
+                    <input type="text" class="form-input" id="settingsGameTime" value="${escapeHtml(settings.default_game_time)}" placeholder="e.g. 7:00 PM">
+                </div>
+                <div class="form-group">
+                    <label>Park Name</label>
+                    <input type="text" class="form-input" id="settingsParkName" value="${escapeHtml(settings.park_name)}">
+                </div>
+                <div class="form-group">
+                    <label>Park Address</label>
+                    <input type="text" class="form-input" id="settingsParkAddress" value="${escapeHtml(settings.park_address)}">
+                </div>
+                <div class="form-group">
+                    <label>Schedule (JSON)</label>
+                    <textarea class="form-input" id="settingsSchedule" rows="4" placeholder='[{"date": "2027-01-07", "opponent": "Team Name", "time": "7:00 PM"}]'>${escapeHtml(settings.schedule)}</textarea>
+                    <small class="text-muted">The scheduler creates each week's game from this list.</small>
+                </div>
+                <div class="form-row" style="gap: var(--space-md); margin-top: var(--space-md);">
+                    <button type="submit" class="btn btn-primary">Save Team</button>
+                    <button type="button" class="btn btn-secondary" onclick="addTeam()">Add Team</button>
+                    ${team && !team.isPrimary ? '<button type="button" class="btn btn-danger" onclick="deleteTeam()">Delete Team</button>' : ''}
+                </div>
+            </form>
+        </div>
+        
+        <div class="card roster-section">
+            <div class="card-header">
+                <h3 class="card-title">Main Group</h3>
+            </div>
+            <div style="padding: 0 var(--space-lg) var(--space-lg);">
+                <p class="text-muted">Weekly event, reminders, lineup images and the chatbot run in this group.</p>
+                <div class="form-row" style="gap: var(--space-md); align-items: center; flex-wrap: wrap;">
+                    <select class="form-input" id="settingsMainGroup" style="max-width: 420px;">
+                        <option value="">-- none --</option>
+                        ${groupOptions(new Set(), main ? main.id : null)}
+                    </select>
+                    <button class="btn btn-primary" onclick="setMainGroup()">Set Main Group</button>
+                    <button class="btn btn-secondary" onclick="testGroupMe()">Show Members</button>
+                </div>
+                ${main && !main.botId ? '<p style="color: var(--warning); margin-top: var(--space-sm);">This group has no bot yet, so the chatbot can\'t reply here. Use "Create Bot" under Saved Groups.</p>' : ''}
+                <div id="gmMembersList" style="margin-top: var(--space-md);"></div>
+            </div>
+        </div>
+        
+        <div class="card roster-section">
+            <div class="card-header">
+                <h3 class="card-title">Sub Request Groups</h3>
+            </div>
+            <div style="padding: 0 var(--space-lg) var(--space-lg);">
+                <p class="text-muted">"sub needed" in the main group posts to every group listed here.</p>
+                ${subRows}
+                <div class="form-row" style="gap: var(--space-md); margin-top: var(--space-md); flex-wrap: wrap;">
+                    <select class="form-input" id="settingsAddSubGroup" style="max-width: 420px;">
+                        ${groupOptions(subIds) || '<option value="">No other saved groups</option>'}
+                    </select>
+                    <button class="btn btn-primary" onclick="addSubGroup()">Add Sub Group</button>
+                </div>
+            </div>
+        </div>
+        
+        <div class="card roster-section">
+            <div class="card-header">
+                <h3 class="card-title">Saved Groups</h3>
+            </div>
+            <div style="padding: 0 var(--space-lg) var(--space-lg);">
+                <p class="text-muted">Shared by all teams. Save a group once, then pick it for any team.</p>
+                ${savedRows}
+                <div class="form-row" style="gap: var(--space-md); margin-top: var(--space-md); flex-wrap: wrap;">
+                    <select class="form-input" id="settingsAvailableGroup" style="max-width: 420px;">
+                        <option value="">Load groups from GroupMe...</option>
+                    </select>
+                    <button class="btn btn-secondary" onclick="loadAvailableGroups()">Load</button>
+                    <button class="btn btn-primary" onclick="saveAvailableGroup()">Save Group</button>
+                </div>
+                <div class="form-row" style="gap: var(--space-md); margin-top: var(--space-md); flex-wrap: wrap;">
+                    <input type="text" class="form-input" id="manualGroupId" placeholder="Group ID" style="max-width: 160px;">
+                    <input type="text" class="form-input" id="manualGroupName" placeholder="Name" style="max-width: 240px;">
+                    <button class="btn btn-secondary" onclick="saveManualGroup()">Save by ID</button>
+                </div>
+            </div>
+        </div>
+        
+        <div class="card roster-section">
+            <div class="card-header">
+                <h3 class="card-title">GroupMe Account</h3>
             </div>
             <form class="settings-form" onsubmit="saveSettings(event)" style="padding: 0 var(--space-lg) var(--space-lg);">
                 <div class="form-group">
@@ -1965,33 +2148,15 @@ function renderSettings(settings) {
                     <input type="password" class="form-input" id="settingsGmToken" 
                            value="${escapeHtml(settings.groupme_access_token)}" 
                            placeholder="Your GroupMe access token">
-                    <small class="text-muted">${tokenDisplay ? 'Currently set: ' + tokenDisplay : 'Not configured'}</small>
+                    <small class="text-muted">${tokenDisplay ? 'Currently set: ' + tokenDisplay : 'Not configured'} · shared by all teams</small>
                 </div>
-                <div class="form-group">
-                    <label>Group ID</label>
-                    <input type="text" class="form-input" id="settingsGmGroupId" 
-                           value="${escapeHtml(settings.groupme_group_id)}" 
-                           placeholder="e.g. 117264419">
-                </div>
-                <div class="form-group">
-                    <label>Bot ID</label>
-                    <input type="text" class="form-input" id="settingsGmBotId" 
-                           value="${escapeHtml(settings.groupme_bot_id)}" 
-                           placeholder="Your GroupMe bot ID">
-                    <small class="text-muted">Create a bot at dev.groupme.com for this group</small>
-                </div>
-                <div class="form-row" style="gap: var(--space-md); margin-top: var(--space-md);">
-                    <button type="submit" class="btn btn-primary">Save Settings</button>
-                    <button type="button" class="btn btn-secondary" onclick="testGroupMe()">Test Connection</button>
-                </div>
+                <button type="submit" class="btn btn-primary">Save Token</button>
             </form>
-            <div id="gmMembersList" style="padding: 0 var(--space-lg) var(--space-lg);">
-            </div>
         </div>
         
         <div class="card roster-section">
             <div class="card-header">
-                <h3 class="card-title">Bot Controls</h3>
+                <h3 class="card-title">Bot Controls (${escapeHtml(teamName)})</h3>
             </div>
             <div style="padding: 0 var(--space-lg) var(--space-lg);">
                 <div style="display: flex; gap: var(--space-md); align-items: center; flex-wrap: wrap; margin-bottom: var(--space-lg);">
@@ -2006,7 +2171,7 @@ function renderSettings(settings) {
                     </button>
                     <span class="text-muted">${chatbotEnabled ? 'Chatbot active — responding to messages' : 'Chatbot paused'}</span>
                 </div>
-                <hr style="border: none; border-top: 1px solid var(--border); margin-bottom: var(--space-lg);">
+                <hr style="border: none; border-top: 1px solid var(--border-color); margin-bottom: var(--space-lg);">
                 <div class="form-group">
                     <label>Send Bot Message</label>
                     <textarea class="form-input" id="botMessageText" rows="3" placeholder="Type a message to post as the bot..."></textarea>
@@ -2020,23 +2185,171 @@ function renderSettings(settings) {
 
 async function saveSettings(event) {
     event.preventDefault();
-    
     const token = document.getElementById('settingsGmToken').value.trim();
-    const groupId = document.getElementById('settingsGmGroupId').value.trim();
-    const botId = document.getElementById('settingsGmBotId').value.trim();
-    
     try {
+        await api('/api/settings', { method: 'POST', body: JSON.stringify({ groupme_access_token: token }) });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to save token: ' + error.message);
+    }
+}
+
+async function saveTeamSettings(event) {
+    event.preventDefault();
+    const name = document.getElementById('settingsTeamName').value.trim();
+    try {
+        if (name && currentTeam() && name !== currentTeam().name) {
+            await api(`/api/teams/${state.teamId}`, { method: 'PUT', body: JSON.stringify({ name }) });
+        }
         await api('/api/settings', {
             method: 'POST',
             body: JSON.stringify({
-                groupme_access_token: token,
-                groupme_group_id: groupId,
-                groupme_bot_id: botId,
+                default_game_time: document.getElementById('settingsGameTime').value,
+                park_name: document.getElementById('settingsParkName').value,
+                park_address: document.getElementById('settingsParkAddress').value,
+                schedule: document.getElementById('settingsSchedule').value
             })
         });
-        alert('Settings saved.');
+        await loadTeams();
+        await loadSettings();
     } catch (error) {
-        alert('Failed to save: ' + error.message);
+        alert('Failed to save team: ' + error.message);
+    }
+}
+
+async function addTeam() {
+    const name = prompt('New team name:');
+    if (!name || !name.trim()) return;
+    try {
+        const result = await api('/api/teams', { method: 'POST', body: JSON.stringify({ name: name.trim() }) });
+        await loadTeams();
+        await switchTeam(result.id);
+    } catch (error) {
+        alert('Failed to add team: ' + error.message);
+    }
+}
+
+async function deleteTeam() {
+    const team = currentTeam();
+    if (!team || !confirm(`Delete team "${team.name}"? Its roster links, groups and settings are removed.`)) return;
+    try {
+        await api(`/api/teams/${team.id}`, { method: 'DELETE' });
+        localStorage.removeItem('ukpTeamId');
+        await loadTeams();
+        await switchTeam(state.teamId);
+    } catch (error) {
+        alert('Failed to delete team: ' + error.message);
+    }
+}
+
+async function setMainGroup() {
+    const ref = document.getElementById('settingsMainGroup').value;
+    try {
+        if (ref) {
+            await api(`/api/teams/${state.teamId}/groups`, { method: 'POST', body: JSON.stringify({ groupRef: parseInt(ref, 10), role: 'main' }) });
+        } else {
+            const settings = await api('/api/settings');
+            if (settings.main_group) await unlinkTeamGroup(settings.main_group.id, 'main', false);
+        }
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to set main group: ' + error.message);
+    }
+}
+
+async function addSubGroup() {
+    const ref = document.getElementById('settingsAddSubGroup').value;
+    if (!ref) return;
+    try {
+        await api(`/api/teams/${state.teamId}/groups`, { method: 'POST', body: JSON.stringify({ groupRef: parseInt(ref, 10), role: 'sub' }) });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to add sub group: ' + error.message);
+    }
+}
+
+async function unlinkTeamGroup(ref, role, reload = true) {
+    try {
+        await api(`/api/teams/${state.teamId}/groups/${ref}/${role}`, { method: 'DELETE' });
+        if (reload) await loadSettings();
+    } catch (error) {
+        alert('Failed to remove group: ' + error.message);
+    }
+}
+
+async function loadAvailableGroups() {
+    const select = document.getElementById('settingsAvailableGroup');
+    select.innerHTML = '<option value="">Loading...</option>';
+    try {
+        const groups = await api('/api/groups/available');
+        const saved = new Set((state.savedGroups || []).map(g => g.groupId));
+        state.availableGroups = groups;
+        select.innerHTML = groups.map(g =>
+            `<option value="${escapeHtml(g.group_id)}" ${saved.has(g.group_id) ? 'disabled' : ''}>${escapeHtml(g.name)} (${g.members_count || 0})${saved.has(g.group_id) ? ' - saved' : ''}</option>`
+        ).join('') || '<option value="">No groups found</option>';
+    } catch (error) {
+        select.innerHTML = '<option value="">Failed to load</option>';
+        alert('Failed to load GroupMe groups: ' + error.message);
+    }
+}
+
+async function saveGroup(groupId, name) {
+    try {
+        await api('/api/groups', { method: 'POST', body: JSON.stringify({ groupId, name }) });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to save group: ' + error.message);
+    }
+}
+
+async function saveAvailableGroup() {
+    const groupId = document.getElementById('settingsAvailableGroup').value;
+    if (!groupId) return;
+    const group = (state.availableGroups || []).find(g => g.group_id === groupId);
+    await saveGroup(groupId, group ? group.name : '');
+}
+
+async function saveManualGroup() {
+    const groupId = document.getElementById('manualGroupId').value.trim();
+    const name = document.getElementById('manualGroupName').value.trim();
+    if (!groupId) return;
+    await saveGroup(groupId, name);
+}
+
+async function editSavedGroup(ref) {
+    const group = (state.savedGroups || []).find(g => g.id === ref);
+    if (!group) return;
+    const name = prompt('Group name:', group.name || '');
+    if (name === null) return;
+    const botId = prompt('Bot ID (leave blank for none):', group.botId || '');
+    if (botId === null) return;
+    try {
+        await api(`/api/groups/${ref}`, { method: 'PUT', body: JSON.stringify({ name, botId }) });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to update group: ' + error.message);
+    }
+}
+
+async function createGroupBot(ref) {
+    const group = (state.savedGroups || []).find(g => g.id === ref);
+    const name = prompt(`Bot name for "${group ? group.name : 'this group'}" (shows as a member in the group):`, 'AI.Drew');
+    if (!name || !name.trim()) return;
+    try {
+        await api(`/api/groups/${ref}/create-bot`, { method: 'POST', body: JSON.stringify({ name: name.trim() }) });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to create bot: ' + error.message);
+    }
+}
+
+async function deleteSavedGroup(ref) {
+    if (!confirm('Delete this saved group? It is removed from every team that uses it.')) return;
+    try {
+        await api(`/api/groups/${ref}`, { method: 'DELETE' });
+        await loadSettings();
+    } catch (error) {
+        alert('Failed to delete group: ' + error.message);
     }
 }
 
@@ -2108,6 +2421,7 @@ async function testGroupMe() {
 // ========================================
 document.addEventListener('DOMContentLoaded', async () => {
     // Check auth status and initialize
+    await loadTeams();
     await checkAuthStatus();
     
     // Show the correct panel based on auth status

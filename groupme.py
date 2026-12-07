@@ -264,3 +264,30 @@ def post_bot_message(bot_id, text):
     resp = requests.post(f'{BASE_URL}/bots/post', json=payload)
     resp.raise_for_status()
     return resp.status_code
+
+
+def list_groups(token):
+    """List GroupMe groups the token's user belongs to."""
+    resp = requests.get(f'{BASE_URL}/groups', params={'token': token, 'per_page': 100, 'omit': 'memberships'})
+    resp.raise_for_status()
+    return [{'group_id': g['id'], 'name': g['name'], 'members_count': g.get('members_count')}
+            for g in resp.json().get('response', [])]
+
+
+def list_bots(token):
+    """List bots owned by the token's user."""
+    resp = requests.get(f'{BASE_URL}/bots', params={'token': token})
+    resp.raise_for_status()
+    return resp.json().get('response', [])
+
+
+def create_bot(token, group_id, name, callback_url=None, avatar_url=None):
+    """Create a bot in a group. Returns the new bot_id."""
+    bot = {'name': name, 'group_id': group_id}
+    if callback_url:
+        bot['callback_url'] = callback_url
+    if avatar_url:
+        bot['avatar_url'] = avatar_url
+    resp = requests.post(f'{BASE_URL}/bots', params={'token': token}, json={'bot': bot})
+    resp.raise_for_status()
+    return resp.json()['response']['bot']['bot_id']

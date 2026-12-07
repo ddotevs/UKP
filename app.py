@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 import chatbot
 import lineup_generator
 import rules_engine
+import teams
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 app.secret_key = os.environ.get('SECRET_KEY', 'ukp-kickball-secret-key-change-in-production')
@@ -302,6 +303,7 @@ def migrate_db():
         pass
     
     conn.close()
+    teams.migrate()
 
 
 def hash_password(password: str) -> str:
@@ -315,6 +317,18 @@ def login_required(f):
             return jsonify({'error': 'Authentication required'}), 401
         return f(*args, **kwargs)
     return decorated_function
+
+
+def current_team_id():
+    """Team the request is for: X-Team-Id header or ?team_id, else the primary team."""
+    raw = request.headers.get('X-Team-Id') or request.args.get('team_id')
+    if raw:
+        try:
+            if teams.get_team(int(raw)):
+                return int(raw)
+        except ValueError:
+            pass
+    return teams.primary_team_id()
 
 
 def get_next_thursday() -> datetime:
@@ -484,10 +498,26 @@ def delete_user(user_id):
 def get_roster():
     conn = get_db()
     c = conn.cursor()
-    c.execute('SELECT player_name, is_female, groupme_user_id FROM main_roster ORDER BY player_name')
-    roster = [{'name': row['player_name'], 'isFemale': bool(row['is_female']), 'groupmeUserId': row['groupme_user_id']} for row in c.fetchall()]
     conn.close()
+    roster = [{'name': row['player_name'], 'isFemale': bool(row['is_female']), 'groupmeUserId': row['groupme_user_id'],
+               'excludeReminders': bool(row['exclude_reminders'])}
+              for row in teams.roster(current_team_id())]
     return jsonify(roster)
+
+
+@app.route('/api/players', methods=['GET'])
+@login_required
+def get_all_players():
+    """All rostered players across every team, with the teams they're on."""
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('''SELECT m.player_name, m.is_female, GROUP_CONCAT(t.team_id) AS team_ids
+                 FROM main_roster m LEFT JOIN team_roster t ON t.player_name = m.player_name
+                 GROUP BY m.player_name ORDER BY m.player_name''')
+    players = [{'name': r['player_name'], 'isFemale': bool(r['is_female']),
+                'teamIds': [int(x) for x in (r['team_ids'] or '').split(',') if x]} for r in c.fetchall()]
+    conn.close()
+    return jsonify(players)
 
 
 @app.route('/api/roster', methods=['POST'])
@@ -502,15 +532,17 @@ def add_player():
     
     conn = get_db()
     c = conn.cursor()
+    # Players can be on several teams: keep one registry row, add team membership
+    c.execute('INSERT OR IGNORE INTO main_roster (player_name, is_female) VALUES (?, ?)',
+              (name, 1 if is_female else 0))
     try:
-        c.execute('INSERT INTO main_roster (player_name, is_female) VALUES (?, ?)',
-                  (name, 1 if is_female else 0))
+        c.execute('INSERT INTO team_roster (team_id, player_name) VALUES (?, ?)', (current_team_id(), name))
         conn.commit()
         conn.close()
         return jsonify({'success': True})
     except sqlite3.IntegrityError:
         conn.close()
-        return jsonify({'error': 'Player already exists'}), 400
+        return jsonify({'error': 'Player is already on this team'}), 400
 
 
 @app.route('/api/roster/<name>', methods=['DELETE'])
@@ -518,7 +550,11 @@ def add_player():
 def delete_player(name):
     conn = get_db()
     c = conn.cursor()
-    c.execute('DELETE FROM main_roster WHERE player_name = ?', (name,))
+    c.execute('DELETE FROM team_roster WHERE team_id = ? AND player_name = ?', (current_team_id(), name))
+    # Drop the registry row only when the player is on no team anymore
+    c.execute('SELECT 1 FROM team_roster WHERE player_name = ?', (name,))
+    if not c.fetchone():
+        c.execute('DELETE FROM main_roster WHERE player_name = ?', (name,))
     conn.commit()
     conn.close()
     return jsonify({'success': True})
@@ -603,9 +639,9 @@ def get_games():
     has_publish_columns = 'is_published' in columns
     
     if has_publish_columns:
-        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo, is_published, published_at FROM games ORDER BY game_date DESC')
+        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo, is_published, published_at FROM games WHERE team_id = ? ORDER BY game_date DESC', (current_team_id(),))
     else:
-        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo FROM games ORDER BY game_date DESC')
+        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo FROM games WHERE team_id = ? ORDER BY game_date DESC', (current_team_id(),))
     
     games = []
     for row in c.fetchall():
@@ -632,11 +668,11 @@ def get_current_game():
     next_thursday = get_next_thursday().date()
     
     if has_publish_columns:
-        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo, is_published, published_at FROM games WHERE game_date = ?',
-                  (next_thursday,))
+        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo, is_published, published_at FROM games WHERE game_date = ? AND team_id = ?',
+                  (next_thursday, current_team_id()))
     else:
-        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo FROM games WHERE game_date = ?',
-                  (next_thursday,))
+        c.execute('SELECT id, game_date, team_name, opponent_name, team_logo FROM games WHERE game_date = ? AND team_id = ?',
+                  (next_thursday, current_team_id()))
     
     game = c.fetchone()
     
@@ -661,7 +697,8 @@ def create_game():
     """Create a new game manually"""
     data = request.json
     game_date = data.get('game_date')
-    team_name = data.get('team_name', '')
+    team_id = current_team_id()
+    team_name = data.get('team_name') or teams.get_team(team_id)['name']
     opponent_name = data.get('opponent_name', '')
     
     if not game_date:
@@ -670,8 +707,8 @@ def create_game():
     conn = get_db()
     c = conn.cursor()
     
-    c.execute('INSERT INTO games (game_date, team_name, opponent_name, is_published) VALUES (?, ?, ?, 0)',
-              (game_date, team_name, opponent_name))
+    c.execute('INSERT INTO games (game_date, team_name, opponent_name, is_published, team_id) VALUES (?, ?, ?, 0, ?)',
+              (game_date, team_name, opponent_name, team_id))
     game_id = c.lastrowid
     conn.commit()
     conn.close()
@@ -824,9 +861,9 @@ def get_game_status(game_id):
     conn = get_db()
     c = conn.cursor()
     
-    # Get main roster
-    c.execute('SELECT player_name, is_female FROM main_roster ORDER BY player_name')
-    main_roster = [{'name': row['player_name'], 'isFemale': bool(row['is_female'])} for row in c.fetchall()]
+    # Get the game's team roster
+    main_roster = [{'name': row['player_name'], 'isFemale': bool(row['is_female'])}
+                   for row in teams.roster(teams.team_for_game(game_id))]
     
     # Get substitutes
     c.execute('SELECT player_name, is_female FROM substitutes ORDER BY player_name')
@@ -1240,8 +1277,8 @@ def get_player_profiles():
     conn = get_db()
     c = conn.cursor()
     # Get all main roster + subs
-    c.execute('SELECT player_name, is_female FROM main_roster ORDER BY player_name')
-    players = [{'name': row['player_name'], 'isFemale': bool(row['is_female']), 'isSub': False} for row in c.fetchall()]
+    players = [{'name': row['player_name'], 'isFemale': bool(row['is_female']), 'isSub': False}
+               for row in teams.roster(current_team_id())]
     c.execute('SELECT player_name, is_female FROM substitutes ORDER BY player_name')
     players.extend([{'name': row['player_name'], 'isFemale': bool(row['is_female']), 'isSub': True} for row in c.fetchall()])
 
@@ -1320,12 +1357,18 @@ def generate_game_lineup(game_id):
 @app.route('/api/settings', methods=['GET'])
 @login_required
 def get_settings():
+    tid = current_team_id()
+    main = teams.main_group(tid)
     return jsonify({
         'groupme_access_token': get_setting('groupme_access_token', ''),
-        'groupme_group_id': get_setting('groupme_group_id', ''),
-        'groupme_bot_id': get_setting('groupme_bot_id', ''),
-        'reminders_paused': get_setting('reminders_paused', '0'),
-        'chatbot_enabled': get_setting('chatbot_enabled', 'true'),
+        'reminders_paused': teams.get_setting('reminders_paused', '0', tid),
+        'chatbot_enabled': teams.get_setting('chatbot_enabled', 'true', tid),
+        'default_game_time': teams.get_setting('default_game_time', '', tid),
+        'park_name': teams.get_setting('park_name', '', tid),
+        'park_address': teams.get_setting('park_address', '', tid),
+        'schedule': teams.get_setting('schedule', '', tid),
+        'main_group': main,
+        'sub_groups': teams.team_groups(tid, 'sub'),
     })
 
 
@@ -1333,9 +1376,22 @@ def get_settings():
 @login_required
 def update_settings():
     data = request.json
-    for key in ('groupme_access_token', 'groupme_group_id', 'groupme_bot_id'):
+    if 'groupme_access_token' in data:
+        set_setting('groupme_access_token', data['groupme_access_token'].strip())
+    tid = current_team_id()
+    for key in ('default_game_time', 'park_name', 'park_address'):
         if key in data:
-            set_setting(key, data[key].strip())
+            teams.set_setting(key, (data[key] or '').strip(), tid)
+    if 'schedule' in data:
+        raw = (data['schedule'] or '').strip()
+        if raw:
+            import json as _json
+            try:
+                parsed = _json.loads(raw)
+                assert isinstance(parsed, list) and all('date' in e for e in parsed)
+            except Exception:
+                return jsonify({'error': 'Schedule must be a JSON list of {"date","opponent","time"}'}), 400
+        teams.set_setting('schedule', raw, tid)
     return jsonify({'success': True})
 
 
@@ -1344,7 +1400,7 @@ def update_settings():
 def toggle_reminders_paused():
     data = request.json
     paused = '1' if data.get('paused') else '0'
-    set_setting('reminders_paused', paused)
+    teams.set_setting('reminders_paused', paused, current_team_id())
     return jsonify({'success': True, 'reminders_paused': paused})
 
 
@@ -1353,8 +1409,216 @@ def toggle_reminders_paused():
 def toggle_chatbot_enabled():
     data = request.json
     enabled = 'true' if data.get('enabled') else 'false'
-    set_setting('chatbot_enabled', enabled)
+    teams.set_setting('chatbot_enabled', enabled, current_team_id())
     return jsonify({'success': True, 'chatbot_enabled': enabled})
+
+
+# ========== Team Routes ==========
+@app.route('/api/teams', methods=['GET'])
+def get_teams():
+    return jsonify(teams.list_teams())
+
+
+@app.route('/api/teams', methods=['POST'])
+@login_required
+def create_team():
+    name = (request.json.get('name') or '').strip()
+    if not name:
+        return jsonify({'error': 'Team name required'}), 400
+    conn = get_db()
+    c = conn.cursor()
+    try:
+        c.execute('INSERT INTO teams (name, is_primary) VALUES (?, 0)', (name,))
+        team_id = c.lastrowid
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({'error': 'A team with that name already exists'}), 400
+    conn.close()
+    return jsonify({'success': True, 'id': team_id})
+
+
+@app.route('/api/teams/<int:team_id>', methods=['PUT'])
+@login_required
+def rename_team(team_id):
+    name = (request.json.get('name') or '').strip()
+    if not name:
+        return jsonify({'error': 'Team name required'}), 400
+    conn = get_db()
+    try:
+        conn.execute('UPDATE teams SET name = ? WHERE id = ?', (name, team_id))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({'error': 'A team with that name already exists'}), 400
+    conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/api/teams/<int:team_id>', methods=['DELETE'])
+@login_required
+def delete_team(team_id):
+    team = teams.get_team(team_id)
+    if not team:
+        return jsonify({'error': 'Team not found'}), 404
+    if team['is_primary']:
+        return jsonify({'error': 'The primary team cannot be deleted'}), 400
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT COUNT(*) FROM games WHERE team_id = ?', (team_id,))
+    if c.fetchone()[0]:
+        conn.close()
+        return jsonify({'error': 'Delete this team\'s games first'}), 400
+    c.execute('DELETE FROM team_groups WHERE team_id = ?', (team_id,))
+    c.execute('DELETE FROM team_roster WHERE team_id = ?', (team_id,))
+    c.execute("DELETE FROM settings WHERE key LIKE ?", (f'team:{team_id}:%',))
+    c.execute('DELETE FROM teams WHERE id = ?', (team_id,))
+    # Remove players who are no longer on any team
+    c.execute('DELETE FROM main_roster WHERE player_name NOT IN (SELECT player_name FROM team_roster)')
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/api/teams/<int:team_id>/roster/<name>/reminders', methods=['PUT'])
+@login_required
+def set_player_reminders(team_id, name):
+    exclude = 1 if request.json.get('exclude') else 0
+    conn = get_db()
+    conn.execute('UPDATE team_roster SET exclude_reminders = ? WHERE team_id = ? AND player_name = ?',
+                 (exclude, team_id, name))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+
+# ========== Saved GroupMe Groups ==========
+@app.route('/api/groups', methods=['GET'])
+@login_required
+def get_saved_groups():
+    return jsonify(teams.list_groups())
+
+
+@app.route('/api/groups', methods=['POST'])
+@login_required
+def save_group():
+    """Save a GroupMe group so any team can use it. Upserts on group_id."""
+    data = request.json
+    group_id = str(data.get('groupId') or '').strip()
+    if not group_id.isdigit():
+        return jsonify({'error': 'GroupMe group ID must be numeric'}), 400
+    name = (data.get('name') or '').strip() or f'Group {group_id}'
+    bot_id = (data.get('botId') or '').strip() or None
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT id FROM groupme_groups WHERE group_id = ?', (group_id,))
+    row = c.fetchone()
+    if row:
+        c.execute('UPDATE groupme_groups SET name = ?, bot_id = COALESCE(?, bot_id) WHERE id = ?', (name, bot_id, row['id']))
+        ref = row['id']
+    else:
+        c.execute('INSERT INTO groupme_groups (group_id, name, bot_id) VALUES (?, ?, ?)', (group_id, name, bot_id))
+        ref = c.lastrowid
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True, 'id': ref})
+
+
+@app.route('/api/groups/<int:ref>', methods=['PUT'])
+@login_required
+def update_group(ref):
+    data = request.json
+    conn = get_db()
+    conn.execute('UPDATE groupme_groups SET name = COALESCE(?, name), bot_id = ? WHERE id = ?',
+                 ((data.get('name') or '').strip() or None, (data.get('botId') or '').strip() or None, ref))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/api/groups/<int:ref>', methods=['DELETE'])
+@login_required
+def delete_group(ref):
+    conn = get_db()
+    conn.execute('DELETE FROM team_groups WHERE group_ref = ?', (ref,))
+    conn.execute('DELETE FROM groupme_groups WHERE id = ?', (ref,))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/api/groups/available', methods=['GET'])
+@login_required
+def groupme_available_groups():
+    """Groups visible to the configured GroupMe account (for the picker)."""
+    token = get_setting('groupme_access_token')
+    if not token:
+        return jsonify({'error': 'GroupMe access token not configured'}), 400
+    try:
+        return jsonify(gm.list_groups(token))
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/groups/<int:ref>/create-bot', methods=['POST'])
+@login_required
+def create_group_bot(ref):
+    """Create a GroupMe bot in a saved group, pointed at this app's callback."""
+    token = get_setting('groupme_access_token')
+    if not token:
+        return jsonify({'error': 'GroupMe access token not configured'}), 400
+    name = (request.json.get('name') or '').strip()
+    if not name:
+        return jsonify({'error': 'Bot name required'}), 400
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT group_id, bot_id FROM groupme_groups WHERE id = ?', (ref,))
+    group = c.fetchone()
+    if not group:
+        conn.close()
+        return jsonify({'error': 'Group not found'}), 404
+    if group['bot_id']:
+        conn.close()
+        return jsonify({'error': 'This group already has a bot'}), 400
+    base = os.environ.get('APP_BASE_URL', 'https://kickball.danielevans.cc').rstrip('/')
+    try:
+        bot_id = gm.create_bot(token, group['group_id'], name, callback_url=f'{base}/api/groupme/callback')
+    except Exception as e:
+        conn.close()
+        return jsonify({'error': str(e)}), 500
+    c.execute('UPDATE groupme_groups SET bot_id = ?, bot_name = ? WHERE id = ?', (bot_id, name, ref))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/api/teams/<int:team_id>/groups', methods=['POST'])
+@login_required
+def link_team_group(team_id):
+    """Attach a saved group to a team as its main group or a sub-request group."""
+    data = request.json
+    ref = data.get('groupRef')
+    role = data.get('role')
+    if role not in ('main', 'sub') or not ref:
+        return jsonify({'error': 'groupRef and role (main|sub) required'}), 400
+    conn = get_db()
+    c = conn.cursor()
+    if role == 'main':
+        c.execute("DELETE FROM team_groups WHERE team_id = ? AND role = 'main'", (team_id,))
+    c.execute('INSERT OR IGNORE INTO team_groups (team_id, group_ref, role) VALUES (?, ?, ?)', (team_id, ref, role))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
+
+
+@app.route('/api/teams/<int:team_id>/groups/<int:ref>/<role>', methods=['DELETE'])
+@login_required
+def unlink_team_group(team_id, ref, role):
+    conn = get_db()
+    conn.execute('DELETE FROM team_groups WHERE team_id = ? AND group_ref = ? AND role = ?', (team_id, ref, role))
+    conn.commit()
+    conn.close()
+    return jsonify({'success': True})
 
 
 # ========== GroupMe Routes ==========
@@ -1378,9 +1642,10 @@ def set_player_groupme(name):
 @login_required
 def groupme_members():
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    main = teams.main_group(current_team_id())
+    group_id = request.args.get('group_id') or (main and main['groupId'])
     if not token or not group_id:
-        return jsonify({'error': 'GroupMe not configured. Set token and group ID in Settings.'}), 400
+        return jsonify({'error': 'GroupMe not configured. Set the token and this team\'s main group in Settings.'}), 400
     try:
         members = gm.get_group_members(token, group_id)
         return jsonify(members)
@@ -1391,9 +1656,10 @@ def groupme_members():
 @app.route('/api/groupme/bot-message', methods=['POST'])
 @login_required
 def send_bot_message():
-    bot_id = get_setting('groupme_bot_id')
+    main = teams.main_group(current_team_id())
+    bot_id = main and main['botId']
     if not bot_id:
-        return jsonify({'error': 'Bot ID not configured. Set it in Settings.'}), 400
+        return jsonify({'error': 'This team\'s main group has no bot. Set one up in Settings.'}), 400
     data = request.json
     text = data.get('text', '').strip()
     if not text:
@@ -1408,8 +1674,10 @@ def send_bot_message():
 @app.route('/api/groupme/post-event/<int:game_id>', methods=['POST'])
 @login_required
 def post_groupme_event(game_id):
+    team_id = teams.team_for_game(game_id)
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    main = teams.main_group(team_id)
+    group_id = main and main['groupId']
     if not token or not group_id:
         return jsonify({'error': 'GroupMe not configured'}), 400
 
@@ -1429,15 +1697,9 @@ def post_groupme_event(game_id):
         conn.close()
         return jsonify({'error': 'Game not found'}), 404
 
-    # Get main roster players for tagging (not subs)
-    c.execute('SELECT player_name FROM main_roster ORDER BY player_name')
-    all_roster = [row['player_name'] for row in c.fetchall()]
-
-    # Build groupme user map from both roster tables
-    c.execute('SELECT player_name, groupme_user_id FROM main_roster WHERE groupme_user_id IS NOT NULL')
-    gm_map = {row['player_name']: row['groupme_user_id'] for row in c.fetchall()}
-    c.execute('SELECT player_name, groupme_user_id FROM substitutes WHERE groupme_user_id IS NOT NULL')
-    gm_map.update({row['player_name']: row['groupme_user_id'] for row in c.fetchall()})
+    # Team roster players for tagging (not subs), map includes subs
+    all_roster = teams.roster_names(team_id)
+    gm_map = teams.gm_map(team_id)
 
     game_date = game['game_date']
     opponent = game['opponent_name']
@@ -1462,7 +1724,7 @@ def post_groupme_event(game_id):
         end_at = f'{game_date}T{hour+1:02d}:{minute:02d}:00-04:00'
 
         # Figure out game number from schedule
-        schedule_json = get_setting('fall_26_schedule')
+        schedule_json = teams.get_setting('schedule', None, team_id)
         game_num = ''
         if schedule_json:
             import json as _json
@@ -1645,9 +1907,10 @@ def post_lineup_image_to_groupme(game_id):
     On re-publish, deletes the old message first, then posts + pins the new one.
     """
     token = get_setting('groupme_access_token')
-    group_id = get_setting('groupme_group_id')
+    main = teams.main_group(teams.team_for_game(game_id))
+    group_id = main and main['groupId']
     if not token or not group_id:
-        return jsonify({'error': 'GroupMe not configured'}), 400
+        return jsonify({'error': 'GroupMe not configured for this team'}), 400
 
     img_bytes = render_lineup_image(game_id)
     if not img_bytes:
@@ -1708,13 +1971,19 @@ def groupme_callback():
     if not data:
         return '', 204
 
-    # Kill switch — set chatbot_enabled to 'false' to silence the bot
-    if get_setting('chatbot_enabled', 'true').lower() != 'true':
+    # Route to the team whose main group sent this; ignore anything else
+    team_id = teams.team_for_group(data.get('group_id', ''))
+    if not team_id:
         return '', 204
 
-    response = chatbot.handle_message(data)
+    # Per-team kill switch — set chatbot_enabled to 'false' to silence the bot
+    if teams.get_setting('chatbot_enabled', 'true', team_id).lower() != 'true':
+        return '', 204
+
+    response = chatbot.handle_message(data, team_id)
     if response:
-        bot_id = get_setting('groupme_bot_id')
+        main = teams.main_group(team_id)
+        bot_id = main and main['botId']
         if bot_id:
             try:
                 gm.post_bot_message(bot_id, response)
