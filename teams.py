@@ -6,6 +6,7 @@ Shared by app.py, chatbot.py and scheduler.py:
   - team-scoped settings (stored as 'team:<id>:<key>' in the settings table)
   - team roster, GroupMe main/sub group lookups
 """
+import fcntl
 import os
 import shutil
 import sqlite3
@@ -70,7 +71,17 @@ def _columns(c, table):
 
 
 def migrate():
-    """Create multi-team tables and move single-team data into the primary team. Idempotent."""
+    """Create multi-team tables and move single-team data into the primary team. Idempotent.
+    Serialized with a file lock: gunicorn workers and the scheduler all call this at startup."""
+    with open(f'{DB_NAME}.migrate.lock', 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            pass  # some bind mounts don't support locks; migration is still idempotent
+        _migrate()
+
+
+def _migrate():
     conn = get_db()
     c = conn.cursor()
     c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='teams'")

@@ -18,6 +18,7 @@ COPY chatbot.py .
 COPY lineup_generator.py .
 COPY rules_engine.py .
 COPY scheduler.py .
+COPY teams.py .
 COPY static/ ./static/
 
 # Create directory for database
